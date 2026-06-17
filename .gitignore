@@ -32,3 +32,5 @@ local.properties
 # Misc
 .DS_Store
 
+.claude/
+
