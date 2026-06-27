@@ -17,6 +17,7 @@ local.properties
 *.class
 *.so
 *.jks
+*.keystore
 .cxx/
 .externalNativeBuild/
 .cxx
@@ -31,6 +32,9 @@ local.properties
 
 # Misc
 .DS_Store
+captures/
+*.hprof
 
 .claude/
+.kotlin/
 

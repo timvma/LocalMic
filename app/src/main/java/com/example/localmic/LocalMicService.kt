@@ -1,0 +1,369 @@
+package com.example.localmic
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+/** UI-facing snapshot of the streaming service, published via [LocalMicService.state]. */
+data class ServiceState(
+    val isRunning: Boolean = false,
+    val url: String = "",
+    val errorMessage: String? = null,
+    val audioLevel: Float = 0f,
+    val connectedClients: Int = 0,
+    val wifiName: String? = null,
+    val audioSettings: AudioSettings = AudioSettings(),
+    val isGated: Boolean = false
+)
+
+data class AudioSettings(
+    val gain: Float = 1.0f,
+    val gateEnabled: Boolean = true,
+    val gateThreshold: Float = 0.05f,
+    val gateHangTimeMs: Long = 500L
+)
+
+/**
+ * Foreground service (type = microphone) that owns the WebRTC + signaling + HTTP stack so the
+ * phone keeps capturing and streaming its mic even when the screen is off / the app is
+ * backgrounded. A microphone-typed foreground service is the only sanctioned way to keep mic
+ * access in the background on Android 9+; partial wake + WiFi(HIGH_PERF) locks keep the CPU and
+ * WiFi radio alive through screen-off.
+ */
+class LocalMicService : Service() {
+
+    private var webRTCManager: WebRTCManager? = null
+    private var signalingServer: SignalingServer? = null
+    private var audioServer: AudioServer? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private var monitorJob: Job? = null
+
+    // Set synchronously on the main thread before any async start work is dispatched, so a
+    // double tap / redelivery can't kick off two concurrent server binds on port 8080.
+    @Volatile
+    private var active = false
+
+    // Server start does blocking IO (socket bind + NetworkInterface walk) — must stay off the
+    // main thread to avoid ANR / NetworkOnMainThreadException.
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    private val notificationManager by lazy {
+        getSystemService(NotificationManager::class.java)
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "LocalMic streaming",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            notificationManager.createNotificationChannel(channel)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                teardown()
+                return START_NOT_STICKY
+            }
+            else -> {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    _state.value = ServiceState(errorMessage = "Microphone permission required")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                try {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        buildNotification(null),
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        else 0
+                    )
+                } catch (t: Throwable) {
+                    Log.e(TAG, "startForeground failed", t)
+                    releaseLocks()
+                    _state.value = ServiceState(errorMessage = "Could not start foreground service")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                if (active) return START_NOT_STICKY
+                active = true
+
+                acquireLocks()
+                ioExecutor.execute { buildAndStartStack() }
+                return START_NOT_STICKY
+            }
+        }
+    }
+
+    private fun buildAndStartStack() {
+        webRTCManager = WebRTCManager(
+            context = applicationContext
+        )
+        webRTCManager?.initialize()
+
+        val signaling = SignalingServer(webRTCManager!!)
+        signaling.onClientCountChanged = { count ->
+            _state.value = _state.value.copy(connectedClients = count)
+        }
+        signalingServer = signaling
+
+        val server = AudioServer(applicationContext, signaling)
+        audioServer = server
+        server.startServer().fold(
+            onSuccess = {
+                val url = server.localUrl
+                updateWifiName(applicationContext)
+                notificationManager.notify(NOTIFICATION_ID, buildNotification(url))
+                _state.value = _state.value.copy(
+                    isRunning = true,
+                    url = url,
+                    errorMessage = null
+                )
+                startAudioMonitoring()
+                Log.d(TAG, "Streaming stack started at $url")
+            },
+            onFailure = { e ->
+                Log.e(TAG, "Failed to start audio server", e)
+                _state.value = ServiceState(errorMessage = "Failed to start server")
+                teardown()
+            }
+        )
+    }
+
+    private fun acquireLocks() {
+        val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "localmic:audio").apply {
+            setReferenceCounted(false)
+            if (!isHeld) acquire()
+        }
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        @Suppress("DEPRECATION")
+        wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "localmic:wifi").apply {
+            setReferenceCounted(false)
+            if (!isHeld) acquire()
+        }
+    }
+
+    private fun startAudioMonitoring() {
+        monitorJob?.cancel()
+        monitorJob = serviceScope.launch {
+            val minBufferSize = AudioRecord.getMinBufferSize(
+                16000,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+
+            if (minBufferSize <= 0) return@launch
+
+            val audioRecord = try {
+                if (ContextCompat.checkSelfPermission(this@LocalMicService, Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED
+                ) return@launch
+
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    16000,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBufferSize
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to create AudioRecord", e)
+                null
+            } ?: return@launch
+
+            var lastSoundTime = 0L
+
+            try {
+                audioRecord.startRecording()
+                val buffer = ShortArray(minBufferSize)
+                while (isActive) {
+                    val read = try { 
+                        audioRecord.read(buffer, 0, buffer.size) 
+                    } catch (e: Exception) { 
+                        Log.e(TAG, "Read error", e)
+                        -1 
+                    }
+
+                    if (read > 0) {
+                        val settings = _state.value.audioSettings
+                        var maxAmplitude = 0f
+                        for (i in 0 until read) {
+                            val absValue = abs(buffer[i].toInt()).toFloat()
+                            if (absValue > maxAmplitude) {
+                                maxAmplitude = absValue
+                            }
+                        }
+                        
+                        val rawLevel = (maxAmplitude / 32767f).coerceIn(0f, 1f)
+                        val level = (rawLevel * settings.gain).coerceIn(0f, 1f)
+                        
+                        val now = System.currentTimeMillis()
+                        if (level > settings.gateThreshold || !settings.gateEnabled) {
+                            lastSoundTime = now
+                        }
+
+                        val shouldBeEnabled = (now - lastSoundTime) < settings.gateHangTimeMs || !settings.gateEnabled
+                        
+                        // Update state only if it changed to reduce UI pressure
+                        if (_state.value.audioLevel != level || _state.value.isGated == shouldBeEnabled) {
+                            _state.value = _state.value.copy(
+                                audioLevel = level,
+                                isGated = !shouldBeEnabled
+                            )
+                        }
+                    } else if (read < 0) {
+                        Log.e(TAG, "AudioRecord read error: $read")
+                        break 
+                    }
+                    delay(200)
+                }
+            }
+catch (e: Exception) {
+                Log.e(TAG, "Audio monitor error", e)
+            } finally {
+                try {
+                    audioRecord.stop()
+                    audioRecord.release()
+                } catch (e: Exception) {}
+                _state.value = _state.value.copy(audioLevel = 0f)
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        if (wakeLock?.isHeld == true) wakeLock?.release()
+        wakeLock = null
+        if (wifiLock?.isHeld == true) wifiLock?.release()
+        wifiLock = null
+    }
+
+    private fun teardown() {
+        active = false
+        monitorJob?.cancel()
+        monitorJob = null
+        audioServer?.stopServer()
+        audioServer = null
+        signalingServer?.reset()
+        signalingServer = null
+        webRTCManager?.dispose()
+        webRTCManager = null
+        releaseLocks()
+        _state.value = _state.value.copy(
+            isRunning = false,
+            url = "",
+            errorMessage = null,
+            audioLevel = 0f,
+            connectedClients = 0
+        )
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        teardown()
+        ioExecutor.shutdown()
+    }
+
+    private fun buildNotification(url: String?): Notification {
+        val contentPI = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopPI = PendingIntent.getService(
+            this, 1,
+            Intent(this, LocalMicService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("LocalMic is streaming")
+            .setContentText(url ?: "Audio server running")
+            .setOngoing(true)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setContentIntent(contentPI)
+            .addAction(0, "Stop", stopPI)
+            .build()
+    }
+
+    companion object {
+        private const val TAG = "LocalMicService"
+        const val ACTION_START = "com.example.localmic.action.START"
+        const val ACTION_STOP = "com.example.localmic.action.STOP"
+        private const val CHANNEL_ID = "localmic_fgs"
+        private const val NOTIFICATION_ID = 1001
+
+        private val _state = MutableStateFlow(ServiceState())
+
+        val state: StateFlow<ServiceState> = _state.asStateFlow()
+
+        fun updateAudioSettings(settings: AudioSettings) {
+            _state.value = _state.value.copy(audioSettings = settings)
+        }
+
+        fun updateWifiName(context: Context) {
+            val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val info = wifiManager.connectionInfo
+            val wifiName = if (info != null && info.networkId != -1) {
+                val ssid = info.ssid
+                if (ssid != "<unknown ssid>" && ssid != null) {
+                    ssid.removePrefix("\"").removeSuffix("\"")
+                } else null
+            } else null
+            _state.value = _state.value.copy(wifiName = wifiName)
+        }
+    }
+}
