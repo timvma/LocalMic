@@ -10,7 +10,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.net.wifi.WifiManager
@@ -50,7 +52,8 @@ data class AudioSettings(
     val gain: Float = 1.0f,
     val gateEnabled: Boolean = true,
     val gateThreshold: Float = 0.05f,
-    val gateHangTimeMs: Long = 500L
+    val gateHangTimeMs: Long = 500L,
+    val selectedMicDeviceId: Int? = null
 )
 
 /**
@@ -88,6 +91,7 @@ class LocalMicService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        serviceInstance = this
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
@@ -205,13 +209,27 @@ class LocalMicService : Service() {
                     != PackageManager.PERMISSION_GRANTED
                 ) return@launch
 
-                AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    16000,
+                val record = AudioRecord(
+                    MediaRecorder.AudioSource.MIC, 16000,
                     AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBufferSize
+                    AudioFormat.ENCODING_PCM_16BIT, minBufferSize
                 )
+
+                val deviceId = _state.value.audioSettings.selectedMicDeviceId
+                if (deviceId != null) {
+                    val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                    val device = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                        .find { it.id == deviceId }
+                    if (device != null) {
+                        if (!record.setPreferredDevice(device)) {
+                            Log.w(TAG, "Failed to set preferred audio device $deviceId")
+                        }
+                    } else {
+                        Log.w(TAG, "Selected device $deviceId not found, using default")
+                    }
+                }
+
+                record
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to create AudioRecord", e)
                 null
@@ -251,11 +269,15 @@ class LocalMicService : Service() {
                         val shouldBeEnabled = (now - lastSoundTime) < settings.gateHangTimeMs || !settings.gateEnabled
                         
                         // Update state only if it changed to reduce UI pressure
-                        if (_state.value.audioLevel != level || _state.value.isGated == shouldBeEnabled) {
+                        val gateChanged = _state.value.isGated == shouldBeEnabled
+                        if (_state.value.audioLevel != level || gateChanged) {
                             _state.value = _state.value.copy(
                                 audioLevel = level,
                                 isGated = !shouldBeEnabled
                             )
+                            if (gateChanged) {
+                                webRTCManager?.setAudioEnabled(shouldBeEnabled)
+                            }
                         }
                     } else if (read < 0) {
                         Log.e(TAG, "AudioRecord read error: $read")
@@ -274,6 +296,11 @@ catch (e: Exception) {
                 _state.value = _state.value.copy(audioLevel = 0f)
             }
         }
+    }
+
+    private fun restartAudioMonitor() {
+        monitorJob?.cancel()
+        if (active) startAudioMonitoring()
     }
 
     private fun releaseLocks() {
@@ -312,6 +339,7 @@ catch (e: Exception) {
     override fun onDestroy() {
         super.onDestroy()
         teardown()
+        serviceInstance = null
         ioExecutor.shutdown()
     }
 
@@ -346,12 +374,19 @@ catch (e: Exception) {
         private const val CHANNEL_ID = "localmic_fgs"
         private const val NOTIFICATION_ID = 1001
 
+        @Volatile
+        private var serviceInstance: LocalMicService? = null
+
         private val _state = MutableStateFlow(ServiceState())
 
         val state: StateFlow<ServiceState> = _state.asStateFlow()
 
         fun updateAudioSettings(settings: AudioSettings) {
+            val prevDeviceId = _state.value.audioSettings.selectedMicDeviceId
             _state.value = _state.value.copy(audioSettings = settings)
+            if (_state.value.isRunning && prevDeviceId != settings.selectedMicDeviceId) {
+                serviceInstance?.restartAudioMonitor()
+            }
         }
 
         fun updateWifiName(context: Context) {
