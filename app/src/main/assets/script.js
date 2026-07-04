@@ -5,6 +5,11 @@ let reconnectTimer = null;
 let reconnectAttempts = 0;
 let audioConnected = false;
 let mediaElement = null;
+let audioCtx = null;
+let scriptNode = null;
+let audioRingBuffer = [];
+const RING_BUFFER_MAX = 8192;
+let audioDc = null;
 const statusDot = document.getElementById('statusDot');
 const statusText = document.getElementById('statusText');
 const mediaMount = document.getElementById('mediaMount');
@@ -248,6 +253,42 @@ function scheduleReconnect(reason) {
     }, delay);
 }
 
+function initAudioContext() {
+    if (audioCtx) return;
+    try {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+        scriptNode = audioCtx.createScriptProcessor(4096, 0, 1);
+        scriptNode.onaudioprocess = (event) => {
+            const output = event.outputBuffer.getChannelData(0);
+            for (let i = 0; i < output.length; i++) {
+                if (audioRingBuffer.length > 0) {
+                    output[i] = audioRingBuffer.shift();
+                } else {
+                    output[i] = 0;
+                }
+            }
+        };
+        const dest = audioCtx.createMediaStreamDestination();
+        scriptNode.connect(dest);
+        if (mediaElement) {
+            mediaElement.srcObject = dest.stream;
+        }
+        logDebug('audioctx', 'created at ' + audioCtx.sampleRate + 'Hz');
+    } catch (e) {
+        logDebug('audioctx', 'error: ' + e.message);
+    }
+}
+
+function pushPcmData(arrayBuffer) {
+    const int16 = new Int16Array(arrayBuffer);
+    for (let i = 0; i < int16.length; i++) {
+        audioRingBuffer.push(int16[i] / 32768);
+    }
+    if (audioRingBuffer.length > RING_BUFFER_MAX) {
+        audioRingBuffer.splice(0, audioRingBuffer.length - RING_BUFFER_MAX);
+    }
+}
+
 function connect() {
     logDebug('connect', `media=${getSelectedMediaMode()} preload=${getSelectedPreloadMode()}`);
     cleanup();
@@ -345,6 +386,16 @@ function cleanup() {
     stopPing();
     audioConnected = false;
     setMediaSession('idle');
+    audioDc = null;
+    audioRingBuffer.length = 0;
+    if (scriptNode) {
+        scriptNode.disconnect();
+        scriptNode = null;
+    }
+    if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+    }
     if (mediaElement) {
         mediaElement.srcObject = null;
         mediaElement.pause();
@@ -388,6 +439,29 @@ async function handleOffer(msg) {
         setMediaSession('connected');
         audioConnected = true;
         setStatus('connected');
+    };
+
+    pc.ondatachannel = (event) => {
+        logDebug('pc:datachannel', event.channel.label);
+        audioDc = event.channel;
+        audioDc.binaryType = 'arraybuffer';
+        audioDc.onopen = () => {
+            logDebug('dc:open', audioDc.label);
+            initAudioContext();
+            setMediaSession('connected');
+            audioConnected = true;
+            setStatus('connected');
+        };
+        audioDc.onclose = () => {
+            logDebug('dc:close', audioDc.label);
+            audioDc = null;
+        };
+        audioDc.onmessage = (msg) => {
+            if (audioCtx && audioCtx.state === 'suspended') {
+                audioCtx.resume();
+            }
+            pushPcmData(msg.data);
+        };
     };
 
     pc.onicecandidate = (event) => {

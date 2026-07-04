@@ -48,12 +48,18 @@ data class ServiceState(
     val isGated: Boolean = false
 )
 
+enum class AudioMode { STANDARD, MANUAL }
+
 data class AudioSettings(
-    val gain: Float = 1.0f,
+    val gainDb: Float = 0f,
     val gateEnabled: Boolean = true,
     val gateThreshold: Float = 0.05f,
     val gateHangTimeMs: Long = 500L,
-    val selectedMicDeviceId: Int? = null
+    val selectedMicDeviceId: Int? = null,
+    val echoCancellation: Boolean = false,
+    val noiseSuppression: Boolean = false,
+    val autoGainControl: Boolean = false,
+    val audioMode: AudioMode = AudioMode.STANDARD
 )
 
 /**
@@ -68,6 +74,7 @@ class LocalMicService : Service() {
     private var webRTCManager: WebRTCManager? = null
     private var signalingServer: SignalingServer? = null
     private var audioServer: AudioServer? = null
+    private var audioRecordCapture: AudioRecordCapture? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -149,6 +156,7 @@ class LocalMicService : Service() {
             context = applicationContext
         )
         webRTCManager?.initialize()
+        webRTCManager?.useManualMode = _state.value.audioSettings.audioMode == AudioMode.MANUAL
 
         val signaling = SignalingServer(webRTCManager!!)
         signaling.onClientCountChanged = { count ->
@@ -194,6 +202,11 @@ class LocalMicService : Service() {
     }
 
     private fun startAudioMonitoring() {
+        val settings = _state.value.audioSettings
+        if (settings.audioMode == AudioMode.MANUAL) {
+            startManualCapture()
+            return
+        }
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             val minBufferSize = AudioRecord.getMinBufferSize(
@@ -249,7 +262,7 @@ class LocalMicService : Service() {
                     }
 
                     if (read > 0) {
-                        val settings = _state.value.audioSettings
+                        val s = _state.value.audioSettings
                         var maxAmplitude = 0f
                         for (i in 0 until read) {
                             val absValue = abs(buffer[i].toInt()).toFloat()
@@ -259,16 +272,15 @@ class LocalMicService : Service() {
                         }
                         
                         val rawLevel = (maxAmplitude / 32767f).coerceIn(0f, 1f)
-                        val level = (rawLevel * settings.gain).coerceIn(0f, 1f)
+                        val level = (rawLevel * AudioRecordCapture.dbToLinear(s.gainDb)).coerceIn(0f, 1f)
                         
                         val now = System.currentTimeMillis()
-                        if (level > settings.gateThreshold || !settings.gateEnabled) {
+                        if (level > s.gateThreshold || !s.gateEnabled) {
                             lastSoundTime = now
                         }
 
-                        val shouldBeEnabled = (now - lastSoundTime) < settings.gateHangTimeMs || !settings.gateEnabled
+                        val shouldBeEnabled = (now - lastSoundTime) < s.gateHangTimeMs || !s.gateEnabled
                         
-                        // Update state only if it changed to reduce UI pressure
                         val gateChanged = _state.value.isGated == shouldBeEnabled
                         if (_state.value.audioLevel != level || gateChanged) {
                             _state.value = _state.value.copy(
@@ -298,9 +310,62 @@ catch (e: Exception) {
         }
     }
 
+    private fun startManualCapture() {
+        audioRecordCapture?.stop()
+        val s = _state.value.audioSettings
+        val capture = AudioRecordCapture(
+            sampleRate = 16000,
+            channelConfig = AudioFormat.CHANNEL_IN_MONO,
+            audioFormat = AudioFormat.ENCODING_PCM_16BIT,
+            audioSource = MediaRecorder.AudioSource.MIC
+        ).apply {
+            gain = AudioRecordCapture.dbToLinear(s.gainDb)
+            var lastSoundTime = 0L
+            onLevel = { level ->
+                val settings = _state.value.audioSettings
+                val gainedLevel = (level * AudioRecordCapture.dbToLinear(settings.gainDb)).coerceIn(0f, 1f)
+                val now = System.currentTimeMillis()
+                if (gainedLevel > settings.gateThreshold || !settings.gateEnabled) {
+                    lastSoundTime = now
+                }
+                val shouldBeOpen = (now - lastSoundTime) < settings.gateHangTimeMs || !settings.gateEnabled
+                val gateChanged = _state.value.isGated == shouldBeOpen
+                if (_state.value.audioLevel != gainedLevel || gateChanged) {
+                    _state.value = _state.value.copy(
+                        audioLevel = gainedLevel,
+                        isGated = !shouldBeOpen
+                    )
+                }
+            }
+            onAudioData = { data ->
+                val settings = _state.value.audioSettings
+                val now = System.currentTimeMillis()
+                if ((now - lastSoundTime) < settings.gateHangTimeMs || !settings.gateEnabled) {
+                    webRTCManager?.broadcastAudio(data)
+                }
+            }
+        }
+        capture.start()
+        audioRecordCapture = capture
+        Log.d(TAG, "Manual AudioRecord capture started")
+    }
+
     private fun restartAudioMonitor() {
-        monitorJob?.cancel()
-        if (active) startAudioMonitoring()
+        if (_state.value.audioSettings.audioMode == AudioMode.MANUAL) {
+            audioRecordCapture?.stop()
+            if (active) startManualCapture()
+        } else {
+            monitorJob?.cancel()
+            if (active) startAudioMonitoring()
+        }
+    }
+
+    private fun updateAudioProcessing(settings: AudioSettings) {
+        webRTCManager?.updateAudioProcessing(
+            echoCancellation = settings.echoCancellation,
+            noiseSuppression = settings.noiseSuppression,
+            autoGainControl = settings.autoGainControl
+        )
     }
 
     private fun releaseLocks() {
@@ -312,6 +377,8 @@ catch (e: Exception) {
 
     private fun teardown() {
         active = false
+        audioRecordCapture?.stop()
+        audioRecordCapture = null
         monitorJob?.cancel()
         monitorJob = null
         audioServer?.stopServer()
@@ -382,10 +449,29 @@ catch (e: Exception) {
         val state: StateFlow<ServiceState> = _state.asStateFlow()
 
         fun updateAudioSettings(settings: AudioSettings) {
-            val prevDeviceId = _state.value.audioSettings.selectedMicDeviceId
+            val prev = _state.value.audioSettings
             _state.value = _state.value.copy(audioSettings = settings)
-            if (_state.value.isRunning && prevDeviceId != settings.selectedMicDeviceId) {
-                serviceInstance?.restartAudioMonitor()
+            val instance = serviceInstance
+            if (_state.value.isRunning && instance != null) {
+                if (prev.audioMode != settings.audioMode) {
+                    instance.webRTCManager?.useManualMode = settings.audioMode == AudioMode.MANUAL
+                    instance.restartAudioMonitor()
+                } else if (prev.selectedMicDeviceId != settings.selectedMicDeviceId) {
+                    instance.restartAudioMonitor()
+                }
+                if (prev.gainDb != settings.gainDb) {
+                    if (settings.audioMode == AudioMode.STANDARD) {
+                        instance.webRTCManager?.setGain(settings.gainDb)
+                    } else {
+                        instance.audioRecordCapture?.gain = AudioRecordCapture.dbToLinear(settings.gainDb)
+                    }
+                }
+                if (prev.echoCancellation != settings.echoCancellation ||
+                    prev.noiseSuppression != settings.noiseSuppression ||
+                    prev.autoGainControl != settings.autoGainControl
+                ) {
+                    instance.updateAudioProcessing(settings)
+                }
             }
         }
 

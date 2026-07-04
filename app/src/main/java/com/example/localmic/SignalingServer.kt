@@ -80,9 +80,11 @@ class SignalingServer(
             }
 
             val clientId = "client_${++clientIdCounter}"
-            Log.d(TAG, "Client $clientId joining")
+            Log.d(TAG, "Client $clientId joining (manualMode=${webRTCManager.useManualMode})")
 
-            webRTCManager.setupAudio()
+            if (!webRTCManager.useManualMode) {
+                webRTCManager.setupAudio()
+            }
 
             val pc = webRTCManager.createPeerConnection(
                 onIceCandidate = { candidate -> sendIceCandidate(clientId, candidate) },
@@ -93,7 +95,11 @@ class SignalingServer(
                 return@post
             }
 
-            webRTCManager.addTracks(pc)
+            if (webRTCManager.useManualMode) {
+                webRTCManager.setupDataChannel(pc)
+            } else {
+                webRTCManager.addTracks(pc)
+            }
 
             val session = ClientSession(clientId, ws, pc)
             clients[clientId] = session

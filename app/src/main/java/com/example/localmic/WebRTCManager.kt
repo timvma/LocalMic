@@ -2,13 +2,17 @@ package com.example.localmic
 
 import android.content.Context
 import android.util.Log
+import kotlin.math.pow
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
+import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpSender
 import org.webrtc.SessionDescription
+import java.nio.ByteBuffer
 
 class WebRTCManager(
     private val context: Context
@@ -16,9 +20,19 @@ class WebRTCManager(
     private var factory: PeerConnectionFactory? = null
     private var audioSource: AudioSource? = null
     private var audioTrack: AudioTrack? = null
+    private val senders = mutableMapOf<PeerConnection, RtpSender>()
+    private val dataChannels = mutableMapOf<PeerConnection, DataChannel>()
 
-    @Volatile
-    private var disposed = false
+    private data class AudioProcessingConfig(
+        val echoCancellation: Boolean = false,
+        val noiseSuppression: Boolean = false,
+        val autoGainControl: Boolean = false
+    )
+    private var audioProcessingConfig = AudioProcessingConfig()
+
+    @Volatile private var disposed = false
+
+    @Volatile var useManualMode = false
 
     private val initLock = Any()
     @Volatile private var initialized = false
@@ -50,20 +64,56 @@ class WebRTCManager(
     }
 
     fun setupAudio() {
-        webrtcHandler.post {
-            if (disposed || audioSource != null) return@post
-            val constraints = MediaConstraints()
-            audioSource = factory?.createAudioSource(constraints)
-            audioTrack = factory?.createAudioTrack(AUDIO_TRACK_ID, audioSource)
-            audioTrack?.setEnabled(true)
-            Log.d(TAG, "Audio track created")
+        if (disposed || audioSource != null) return
+        val config = audioProcessingConfig
+        val constraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("goog.echoCancellation", config.echoCancellation.toString()))
+            mandatory.add(MediaConstraints.KeyValuePair("goog.noiseSuppression", config.noiseSuppression.toString()))
+            mandatory.add(MediaConstraints.KeyValuePair("goog.autoGainControl", config.autoGainControl.toString()))
         }
+        audioSource = factory?.createAudioSource(constraints)
+        audioTrack = factory?.createAudioTrack(AUDIO_TRACK_ID, audioSource)
+        audioTrack?.setEnabled(true)
+        Log.d(TAG, "Audio track created")
     }
 
     fun setAudioEnabled(enabled: Boolean) {
         webrtcHandler.post {
             audioTrack?.setEnabled(enabled)
             Log.d(TAG, "Audio track enabled: $enabled")
+        }
+    }
+
+    fun setGain(gainDb: Float) {
+        webrtcHandler.post {
+            val linear = 10.0.pow(gainDb / 20.0).toFloat()
+            audioTrack?.setVolume(linear.toDouble())
+            Log.d(TAG, "Gain set to ${gainDb} dB")
+        }
+    }
+
+    fun updateAudioProcessing(
+        echoCancellation: Boolean,
+        noiseSuppression: Boolean,
+        autoGainControl: Boolean
+    ) {
+        webrtcHandler.post {
+            if (disposed) return@post
+            audioProcessingConfig = AudioProcessingConfig(echoCancellation, noiseSuppression, autoGainControl)
+            audioSource?.dispose()
+            val constraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("goog.echoCancellation", echoCancellation.toString()))
+                mandatory.add(MediaConstraints.KeyValuePair("goog.noiseSuppression", noiseSuppression.toString()))
+                mandatory.add(MediaConstraints.KeyValuePair("goog.autoGainControl", autoGainControl.toString()))
+            }
+            audioSource = factory?.createAudioSource(constraints)
+            val newTrack = factory?.createAudioTrack(AUDIO_TRACK_ID, audioSource)
+            for ((_, sender) in senders) {
+                sender.setTrack(newTrack, false)
+            }
+            audioTrack = newTrack
+            audioTrack?.setEnabled(true)
+            Log.d(TAG, "Audio processing updated: EC=$echoCancellation NS=$noiseSuppression AGC=$autoGainControl")
         }
     }
 
@@ -96,8 +146,32 @@ class WebRTCManager(
 
     fun addTracks(pc: PeerConnection) {
         audioTrack?.let {
-            pc.addTrack(it, listOf("stream0"))
+            val sender = pc.addTrack(it, listOf("stream0"))
+            if (sender != null) {
+                senders[pc] = sender
+            }
             Log.d(TAG, "Audio track attached")
+        }
+    }
+
+    fun setupDataChannel(pc: PeerConnection) {
+        if (disposed) return
+        val init = DataChannel.Init().apply {
+            ordered = false
+            maxRetransmits = 0
+        }
+        val dc = pc.createDataChannel("audio", init)
+        dataChannels[pc] = dc
+        Log.d(TAG, "DataChannel created for peer")
+    }
+
+    fun broadcastAudio(data: ByteArray) {
+        webrtcHandler.post {
+            for ((pc, dc) in dataChannels) {
+                if (dc.state() == DataChannel.State.OPEN) {
+                    dc.send(DataChannel.Buffer(ByteBuffer.wrap(data), true))
+                }
+            }
         }
     }
 
@@ -139,7 +213,11 @@ class WebRTCManager(
     }
 
     fun disposePeerConnection(pc: PeerConnection) {
-        webrtcHandler.post { pc.dispose() }
+        webrtcHandler.post {
+            senders.remove(pc)
+            dataChannels.remove(pc)
+            pc.dispose()
+        }
     }
 
     fun dispose() {
@@ -147,6 +225,8 @@ class WebRTCManager(
         webrtcHandler.post {
             audioTrack?.setEnabled(false)
             audioSource?.dispose()
+            senders.clear()
+            dataChannels.clear()
             factory?.dispose()
             audioTrack = null
             audioSource = null

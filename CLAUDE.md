@@ -1,87 +1,102 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance when working with code in this repository.
 
 ## Project Overview
 
-**localmic** is an Android application built with Kotlin Compose. It's a new project with a basic template structure.
+**localmic** — Android app that turns the phone into a network-accessible microphone. Streams real-time audio over the local network via WebRTC, with a NanoHTTPD-based signaling/HTTP server serving a browser client.
 
-## Project Structure
-
-```
-localmic/
-├── app/
-│   ├── src/
-│   │   ├── main/java/com/example/localmic/
-│   │   │   ├── MainActivity.kt          # Entry point
-│   │   │   └── ui/theme/                # Compose theme
-│   │   ├── test/java/                   # Unit tests
-│   │   └── androidTest/java/            # Instrumentation tests
-│   └── build.gradle.kts
-├── settings.gradle.kts                  # Project config, includes :app module
-└── build.gradle.kts                     # Top-level build config
-```
-
-## Build System
-
-- **Gradle** with Kotlin DSL (`.kts` files)
-- Uses **version catalogs** (`libs` extension function)
-- Android compile SDK 36, min SDK 24, target SDK 36
-- Kotlin Compose for UI
-
-## Common Commands
-
-### Build & Run
-```bash
-# Build debug APK
-./gradlew assembleDebug
-
-# Build release APK (note: optimization disabled in release build type)
-./gradlew assembleRelease
-
-# Install debug APK on connected device
-./gradlew installDebug
-
-# Run the app
-./gradlew runDebug
-```
-
-### Tests
-```bash
-# All unit tests
-./gradlew testDebugUnitTest
-
-# All instrumentation tests
-./gradlew connectedDebugAndroidTest
-
-# Run a single test class
-./gradlew testDebugUnitTest --tests "com.example.localmic.ExampleUnitTest"
-
-# Run a single instrumentation test
-./gradlew connectedDebugAndroidTest --tests "com.example.localmic.ExampleInstrumentedTest"
-```
-
-### Linting & Formatting
-```bash
-# Check lint
-./gradlew lint
-
-# Check lint for debug variant only
-./gradlew lintDebug
-```
-
-### Clean
-```bash
-# Clean build artifacts
-./gradlew clean
-```
+- **Package**: `com.example.localmic`
+- **Min SDK**: 24, **Target/Compile SDK**: 37
+- **License**: MIT
 
 ## Architecture
 
-This is a **new project template** with:
+**Service + Activity** architecture:
 
-1. **MainActivity** - Single activity using Compose, currently displays a `Greeting` composable
-2. **ui.theme** - Compose theme with Color, Theme, and Type definitions
-3. **Tests** - Basic example unit and instrumentation tests
+1. **`MainActivity`** — Compose UI with 3-page `HorizontalPager` (Home/Focus/Settings). Handles `RECORD_AUDIO` and `POST_NOTIFICATIONS` permission requests. Starts/stops the foreground service.
 
-The project uses **AndroidX libraries** with Compose Material 3 and follows modern Android development patterns with a single-activity architecture.
+2. **`LocalMicService`** — Foreground service (microphone type). Core orchestrator: acquires wake+wifi locks, creates the audio stack, monitors audio levels, gates audio. Exposes `ServiceState` via `StateFlow`.
+
+3. **`AudioServer`** — `NanoWSD` (NanoHTTPD WebSocket) on port 8080. Serves web UI from assets (`index.html`, `styles.css`, `script.js`). Routes `/signaling` WebSocket connections to `SignalingServer`.
+
+4. **`SignalingServer`** — WebRTC signaling: handles `join`, `answer`, `ice-candidate`, `ping` messages. Creates PeerConnections, manages SDP offers/answers, tracks client sessions.
+
+5. **`WebRTCManager`** — Wraps Google WebRTC (`PeerConnectionFactory`). Manages `AudioSource`/`AudioTrack`, PeerConnections, DataChannels. All operations on dedicated `HandlerThread`. Uses STUN server `stun:stun.l.google.com:19302`.
+
+6. **`AudioRecordCapture`** — Low-level `AudioRecord` PCM capture for MANUAL mode. Applies digital gain, reports audio level.
+
+### Two Audio Streaming Modes
+- **STANDARD**: WebRTC captures audio internally via its `AudioSource`. Service monitors levels and gates the track (enables/disables audio).
+- **MANUAL**: `AudioRecordCapture` reads raw PCM, applies gain, sends over WebRTC DataChannels via `broadcastAudio()`.
+
+### Noise Gate
+Audio level monitored continuously. If below threshold for longer than hang time, the WebRTC audio track is disabled (muted). Visual indicator shown in UI + waveform.
+
+## Source File Map
+
+```
+app/src/main/java/com/example/localmic/
+├── MainActivity.kt           # Entry point, Compose host, permissions
+├── LocalMicService.kt        # Foreground service, streaming orchestration
+├── AudioServer.kt            # NanoHTTPD HTTP+WebSocket server (port 8080)
+├── SignalingServer.kt        # WebRTC signaling logic
+├── WebRTCManager.kt          # WebRTC peer/factory management
+├── AudioRecordCapture.kt     # Low-level AudioRecord PCM capture
+└── ui/
+    ├── HomeScreen.kt         # Start/stop, QR code, URL display
+    ├── FocusScreen.kt        # Connected clients, activity indicator
+    ├── SettingsScreen.kt     # Settings container
+    ├── AudioModeSettings.kt  # STANDARD vs MANUAL mode selection
+    ├── MicrophoneSettings.kt # Mic device selection, audio processing toggles, gain
+    ├── NoiseGate.kt          # Gate config (threshold, hang time)
+    ├── WaveVisualizer.kt     # Animated waveform canvas composable
+    └── theme/
+        ├── Color.kt, Theme.kt, Type.kt
+
+app/src/main/assets/
+├── index.html                # WebRTC browser client (two-page: receiver + QR)
+├── styles.css                # Neumorphic dark theme design system
+└── script.js                 # WebRTC client JS (track + datachannel modes, auto-reconnect)
+
+app/src/main/res/             # Standard Android resources
+```
+
+## Dependencies
+
+| Library | Version | Purpose |
+|---------|---------|---------|
+| `androidx.compose:compose-bom` | 2026.02.01 | Compose UI (Material3, tooling) |
+| `org.nanohttpd:nanohttpd-websocket` | 2.3.1 | HTTP server + WebSocket |
+| `com.google.zxing:core` | 3.5.3 | QR code generation on HomeScreen |
+| `org.jitsi:webrtc` | 124.0.0 | Google WebRTC (via Jitsi fork) |
+| `androidx.lifecycle:lifecycle-runtime-compose` | 2.10.0 | StateFlow collection in Compose |
+
+## Build System
+
+- **Gradle 9.4.1** with Kotlin DSL
+- **Version catalogs** in `gradle/libs.versions.toml`
+- AGP 9.2.1, Kotlin 2.2.10
+- compileSdk 37, minSdk 24, targetSdk 37
+
+### Commands
+```bash
+./gradlew assembleDebug              # Build debug APK
+./gradlew installDebug               # Install on device
+./gradlew testDebugUnitTest          # Unit tests
+./gradlew connectedDebugAndroidTest  # Instrumentation tests
+./gradlew lintDebug                  # Lint check
+```
+
+## Key Design Decisions
+
+- **Foreground service** with `foregroundServiceType="microphone"` keeps mic alive with screen off
+- **Partial wake lock** + `WIFI_MODE_FULL_HIGH_PERF` lock prevents sleep
+- **WebSocket disconnect ≠ audio drop** — PeerConnection kept alive even if browser throttles WS (handles `pageshow`/`focus` reconnect on client side)
+- **WebRTC runs on dedicated thread** — `WebRTCThread` `HandlerThread` for all PeerConnection ops
+- **Cleartext traffic** enabled in manifest (HTTP, not HTTPS — local network only)
+
+## Tests
+
+- `ExampleUnitTest` — trivial (2+2=4)
+- `ExampleInstrumentedTest` — checks app context package name

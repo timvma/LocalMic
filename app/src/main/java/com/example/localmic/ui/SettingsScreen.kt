@@ -1,6 +1,8 @@
 package com.example.localmic.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -17,6 +19,7 @@ fun SettingsScreen() {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(32.dp)
     ) {
         Text(
@@ -26,6 +29,13 @@ fun SettingsScreen() {
         )
 
         Spacer(modifier = Modifier.height(32.dp))
+
+        AudioModeSettings(
+            settings = settings,
+            onUpdateSettings = { LocalMicService.updateAudioSettings(it) }
+        )
+
+        Spacer(modifier = Modifier.height(24.dp))
 
         NoiseGate(
             settings = settings,
@@ -39,7 +49,7 @@ fun SettingsScreen() {
             onUpdateSettings = { LocalMicService.updateAudioSettings(it) }
         )
 
-        Spacer(modifier = Modifier.weight(1f))
+        Spacer(modifier = Modifier.height(16.dp))
 
         if (serviceState.isGated) {
             Surface(
@@ -61,6 +71,8 @@ fun SettingsScreen() {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
         )
+
+        Spacer(modifier = Modifier.height(16.dp))
     }
 }
 

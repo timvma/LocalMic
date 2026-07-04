@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.localmic.AudioMode
 import com.example.localmic.AudioSettings
 
 @Composable
@@ -70,44 +71,113 @@ fun MicrophoneSettings(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        Text(
-            text = "Microphone Source",
-            style = MaterialTheme.typography.labelLarge
-        )
-
-        Spacer(modifier = Modifier.height(4.dp))
-
-        MicDeviceOption(
-            name = "System default",
-            isSelected = settings.selectedMicDeviceId == null,
-            onClick = { onUpdateSettings(settings.copy(selectedMicDeviceId = null)) }
-        )
-
-        micDevices.forEach { device ->
-            MicDeviceOption(
-                name = device.productName?.toString()
-                    ?: deviceTypeLabel(device.type),
-                isSelected = settings.selectedMicDeviceId == device.id,
-                onClick = { onUpdateSettings(settings.copy(selectedMicDeviceId = device.id)) }
+        if (settings.audioMode == AudioMode.STANDARD) {
+            Text(
+                text = "Microphone Source",
+                style = MaterialTheme.typography.labelLarge
             )
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            MicDeviceOption(
+                name = "System default",
+                isSelected = settings.selectedMicDeviceId == null,
+                onClick = { onUpdateSettings(settings.copy(selectedMicDeviceId = null)) }
+            )
+
+            micDevices.forEach { device ->
+                MicDeviceOption(
+                    name = device.productName?.toString()
+                        ?: deviceTypeLabel(device.type),
+                    isSelected = settings.selectedMicDeviceId == device.id,
+                    onClick = { onUpdateSettings(settings.copy(selectedMicDeviceId = device.id)) }
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(16.dp))
 
         Text(
-            text = "Digital Gain: ${"%.1f".format(settings.gain)}x",
+            text = "Gain: ${"%.0f".format(settings.gainDb)} dB",
             style = MaterialTheme.typography.labelLarge
         )
         Slider(
-            value = settings.gain,
-            onValueChange = { onUpdateSettings(settings.copy(gain = it)) },
-            valueRange = 1.0f..4.0f
+            value = settings.gainDb,
+            onValueChange = { onUpdateSettings(settings.copy(gainDb = it)) },
+            valueRange = -30f..12f,
+            steps = 41
         )
         Text(
-            text = "Amplifies the signal for the level meter and gate.",
+            text = "Digital gain applied to the audio stream. -30 dB to +12 dB.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+
+        if (settings.audioMode == AudioMode.STANDARD) {
+            Spacer(modifier = Modifier.height(24.dp))
+            Text(
+                text = "Audio Processing",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Echo Cancellation", style = MaterialTheme.typography.labelLarge)
+                Switch(
+                    checked = settings.echoCancellation,
+                    onCheckedChange = { onUpdateSettings(settings.copy(echoCancellation = it)) }
+                )
+            }
+            Text(
+                text = "Suppresses echo from the speaker to the microphone.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Noise Suppression", style = MaterialTheme.typography.labelLarge)
+                Switch(
+                    checked = settings.noiseSuppression,
+                    onCheckedChange = { onUpdateSettings(settings.copy(noiseSuppression = it)) }
+                )
+            }
+            Text(
+                text = "Reduces background noise from the audio stream.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Auto Gain Control", style = MaterialTheme.typography.labelLarge)
+                Switch(
+                    checked = settings.autoGainControl,
+                    onCheckedChange = { onUpdateSettings(settings.copy(autoGainControl = it)) }
+                )
+            }
+            Text(
+                text = "Automatically adjusts mic gain to maintain consistent levels.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
