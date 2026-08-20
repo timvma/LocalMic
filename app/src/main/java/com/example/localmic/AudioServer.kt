@@ -75,7 +75,8 @@ class AudioServer(
         val response = when {
             uri == "/" || uri == "/index.html" -> serveAsset("index.html", MIME_HTML)
             uri == "/styles.css" -> serveAsset("styles.css", "text/css")
-            uri == "/script.js" -> serveAsset("script.js", "application/javascript")
+            uri.startsWith("/js/") -> serveAsset(uri.removePrefix("/"), "application/javascript")
+            uri == "/audio-processor.js" -> serveAsset("audio-processor.js", "application/javascript")
             uri == "/keepalive" -> newFixedLengthResponse(Response.Status.OK, "text/plain", "ok")
             else -> newFixedLengthResponse(
                 Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not Found"

@@ -670,3 +670,74 @@ video.media-output {
     padding: 0 1rem;
     gap: 6px;
 }
+
+/* --- Latency / Quality slider --- */
+.latency-control {
+    width: 100%;
+    padding: 0.75rem 1rem;
+    border-radius: 18px;
+    background: var(--surface);
+    box-shadow: var(--shadow-inset-small);
+}
+
+.latency-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.latency-control input[type="range"] {
+    width: 100%;
+    height: 12px;
+    margin: 8px 0 4px;
+    -webkit-appearance: none;
+    appearance: none;
+    background: var(--surface);
+    border-radius: 999px;
+    box-shadow: var(--shadow-inset-small);
+    outline: none;
+    cursor: pointer;
+}
+
+.latency-control input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 24px;
+    height: 24px;
+    border: none;
+    border-radius: 50%;
+    background: var(--accent);
+    cursor: pointer;
+    box-shadow: 5px 5px 10px rgba(0, 0, 0, 0.52), -5px -5px 10px rgba(255, 255, 255, 0.06);
+    transition: transform 0.18s ease;
+}
+
+.latency-control input[type="range"]::-webkit-slider-thumb:hover {
+    transform: scale(1.05);
+}
+
+.latency-control input[type="range"]::-webkit-slider-thumb:active {
+    box-shadow: var(--shadow-inset-small);
+}
+
+.latency-control input[type="range"]::-moz-range-thumb {
+    width: 24px;
+    height: 24px;
+    border: none;
+    border-radius: 50%;
+    background: var(--accent);
+    cursor: pointer;
+    box-shadow: 5px 5px 10px rgba(0, 0, 0, 0.52), -5px -5px 10px rgba(255, 255, 255, 0.06);
+}
+
+.latency-control input[type="range"]::-moz-range-track {
+    height: 12px;
+    border-radius: 999px;
+    background: var(--surface);
+    box-shadow: var(--shadow-inset-small);
+}
+
+.latency-labels {
+    display: flex;
+    justify-content: space-between;
+}

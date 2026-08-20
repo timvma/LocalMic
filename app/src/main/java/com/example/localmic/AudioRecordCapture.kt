@@ -38,15 +38,15 @@ class AudioRecordCapture(
             return
         }
 
-        bufferSize = minBufferSize
-        val record = AudioRecord(audioSource, sampleRate, channelConfig, audioFormat, minBufferSize)
+        bufferSize = minBufferSize.coerceAtMost(1600)
+        val record = AudioRecord(audioSource, sampleRate, channelConfig, audioFormat, bufferSize)
         audioRecord = record
         record.startRecording()
         running = true
-        Log.d(TAG, "AudioRecord started: ${sampleRate}Hz $channelConfig $audioFormat")
+        Log.d(TAG, "AudioRecord started: ${sampleRate}Hz $channelConfig $audioFormat, buffer=$bufferSize")
 
         captureJob = scope.launch {
-            val buffer = ByteArray(minBufferSize)
+            val buffer = ByteArray(bufferSize)
             while (isActive && running) {
                 val read = record.read(buffer, 0, buffer.size)
                 if (read > 0) {

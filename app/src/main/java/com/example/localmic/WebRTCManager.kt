@@ -13,6 +13,7 @@ import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpSender
 import org.webrtc.SessionDescription
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 
 class WebRTCManager(
     private val context: Context
@@ -21,7 +22,7 @@ class WebRTCManager(
     private var audioSource: AudioSource? = null
     private var audioTrack: AudioTrack? = null
     private val senders = mutableMapOf<PeerConnection, RtpSender>()
-    private val dataChannels = mutableMapOf<PeerConnection, DataChannel>()
+    private val dataChannels = ConcurrentHashMap<PeerConnection, DataChannel>()
 
     private data class AudioProcessingConfig(
         val echoCancellation: Boolean = false,
@@ -166,11 +167,9 @@ class WebRTCManager(
     }
 
     fun broadcastAudio(data: ByteArray) {
-        webrtcHandler.post {
-            for ((pc, dc) in dataChannels) {
-                if (dc.state() == DataChannel.State.OPEN) {
-                    dc.send(DataChannel.Buffer(ByteBuffer.wrap(data), true))
-                }
+        for ((pc, dc) in dataChannels) {
+            if (dc.state() == DataChannel.State.OPEN) {
+                dc.send(DataChannel.Buffer(ByteBuffer.wrap(data), true))
             }
         }
     }
