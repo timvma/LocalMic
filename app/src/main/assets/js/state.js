@@ -1,0 +1,33 @@
+export const state = {
+  pc: null,
+  ws: null,
+  pingInterval: null,
+  reconnectTimer: null,
+  reconnectAttempts: 0,
+  audioConnected: false,
+  mediaElement: null,
+  audioCtx: null,
+  scriptNode: null,
+  workletNode: null,
+  audioDc: null,
+  audioRingBuffer: [],
+  bufferConfig: { ringBufferMax: 9216, scriptProcessor: 2048 },
+  clientMuted: false,
+  debugLines: [],
+  onMediaEnded: null,
+};
+
+export const dom = {
+  statusDot: document.getElementById('statusDot'),
+  statusText: document.getElementById('statusText'),
+  mediaMount: document.getElementById('mediaMount'),
+  debugLog: document.getElementById('debugLog'),
+  debugVisibility: document.getElementById('debugVisibility'),
+  debugPageState: document.getElementById('debugPageState'),
+  debugMediaState: document.getElementById('debugMediaState'),
+  debugPcState: document.getElementById('debugPcState'),
+  debugIceState: document.getElementById('debugIceState'),
+  debugWsState: document.getElementById('debugWsState'),
+  clearDebugBtn: document.getElementById('clearDebugBtn'),
+  mediaSessionStatus: document.getElementById('mediaSessionStatus'),
+};
